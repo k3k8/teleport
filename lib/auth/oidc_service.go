@@ -196,10 +196,10 @@ func (o *ossOIDCService) ValidateOIDCAuthCallback(ctx context.Context, q url.Val
 	if err != nil {
 		return nil, trace.Wrap(err)
 	}
-	roleTTL := fetchedRoles.AdjustSessionTTL(apidefaults.MaxCertDuration)
-	sessionTTL := utils.MinTTL(roleTTL, req.CertTTL)
+	maxSessionTTL := fetchedRoles.AdjustSessionTTL(apidefaults.MaxCertDuration)
+	sessionTTL := utils.MinTTL(maxSessionTTL, req.CertTTL)
 
-	user, err := o.upsertOIDCUser(ctx, req, connector, username, claims.Subject, roles, traits, sessionTTL)
+	user, err := o.upsertOIDCUser(ctx, req, connector, username, claims.Subject, roles, traits, sessionTTL, maxSessionTTL)
 	if err != nil {
 		return nil, trace.Wrap(err)
 	}
@@ -295,7 +295,7 @@ func (o *ossOIDCService) upsertOIDCUser(
 	username, subject string,
 	roles []string,
 	traits map[string][]string,
-	sessionTTL time.Duration,
+	sessionTTL, maxSessionTTL time.Duration,
 ) (types.User, error) {
 	o.server.logger.DebugContext(ctx, "Generating dynamic OIDC identity",
 		"connector", connector.GetName(),
@@ -303,7 +303,8 @@ func (o *ossOIDCService) upsertOIDCUser(
 		"roles", roles,
 	)
 
-	expires := o.server.GetClock().Now().UTC().Add(sessionTTL)
+	now := o.server.GetClock().Now().UTC()
+	expires := now.Add(sessionTTL)
 	user := &types.UserV2{
 		Kind:    types.KindUser,
 		Version: types.V2,
@@ -345,6 +346,8 @@ func (o *ossOIDCService) upsertOIDCUser(
 		if !ref.IsSameProvider(existingUser.GetCreatedBy().Connector) {
 			return nil, trace.AlreadyExists("local user %q already exists and is not an OIDC user", username)
 		}
+		// A short `tsh login` must not cut short the user's other sessions.
+		user.SetExpiry(SSOUserExpiry(existingUser.Expiry(), now, sessionTTL, maxSessionTTL))
 		user.SetRevision(existingUser.GetRevision())
 		if _, err := o.server.UpdateUser(ctx, user); err != nil {
 			return nil, trace.Wrap(err)
